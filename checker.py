@@ -3,44 +3,36 @@
 Usage:
     python checker.py reference.txt answer.txt
     python checker.py reference.txt answer.txt --json
+    python checker.py reference.txt answer.txt --strict
     python checker.py --examples
 
-The answer is split into sentences (the "claims"). Each claim is compared to
-the sentences of the reference by shared content words, and numbers and
-negations are checked separately so "60 days" doesn't pass for "30 days".
+The answer is cut into claims (sentences, then clauses joined by "but" or
+", and"). Each claim is matched against the reference by weighted word overlap,
+where rare words count for more than words the document repeats everywhere.
+Numbers, negation, antonyms and "used"/"unused" style flips are checked
+separately so a claim with the right words but the wrong meaning is caught.
 """
 
 import argparse
 import json
+import math
 import re
 import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-STOPWORDS = set("""
-a an the and or but if so of to in on at by for from with within into onto
-is are was were be been being am do does did have has had
-it its this that these those they them their we us our you your i my me he she his her
-will would can could should may might must shall
-as than then there here also just very all any every each some more most other
-what which who whom when where how why about over under up out
-""".split())
-
-NEGATIONS = {"not", "no", "never", "cannot", "without", "non", "none"}
-
-NUMBER_WORDS = {
-    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
-    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "fourteen": 14,
-    "thirty": 30, "sixty": 60, "ninety": 90,
-}
-
-# words that make a reference sentence a "hard" fact an answer shouldn't skip
-RESTRICTION_WORDS = {"must", "only", "cannot", "not", "never", "final"}
+import lexicon
 
 SUPPORTED_AT = 0.8
 PARTIAL_AT = 0.5
 SAME_TOPIC_AT = 0.4   # below this we don't trust a number/negation comparison
 ON_TOPIC_AT = 0.2
+PAIR_GAIN = 0.1       # two joined reference sentences must beat one by this much
+MISSING_TOPIC_AT = 0.3
+OFF_TOPIC_BELOW = 0.1  # share of the answer's words that appear anywhere in the reference
+
+CLAUSE_BREAK = re.compile(r",\s+(?:and|but|while|although)\s+|\s+but\s+", re.I)
+WEEKS = re.compile(r"(\d+(?:\.\d+)?|%s)[\s-]*weeks?\b" % "|".join(lexicon.NUMBER_WORDS))
 
 
 @dataclass
@@ -49,6 +41,7 @@ class Sentence:
     words: dict          # stem -> the word as written
     numbers: set
     negated: bool
+    flipped: set         # stems written with a prefix like "un-"
 
 
 @dataclass
@@ -71,6 +64,13 @@ def split_sentences(text):
     return out
 
 
+def split_claims(text):
+    claims = []
+    for sentence in split_sentences(text):
+        claims.extend(c.strip() for c in CLAUSE_BREAK.split(sentence) if c.strip())
+    return claims
+
+
 def stem(word):
     for suffix in ("ing", "ed", "s"):
         if word.endswith(suffix) and not word.endswith("ss") and len(word) - len(suffix) >= 3:
@@ -83,75 +83,143 @@ def stem(word):
     return word
 
 
+def _weeks_to_days(match):
+    raw = match.group(1)
+    value = float(raw) if raw[0].isdigit() else lexicon.NUMBER_WORDS[raw]
+    return " %g days " % (value * 7)
+
+
 def analyse(text):
-    lowered = text.lower().replace("n't", " not ")
-    tokens = re.findall(r"[a-z]+|\d+(?:\.\d+)?", lowered)
-    words, numbers, negated = {}, set(), False
-    for tok in tokens:
+    low = text.lower().replace("\u2019", "'")
+    low = low.replace("can't", "cannot").replace("won't", "will not").replace("n't", " not ")
+    for phrase, replacement in lexicon.PHRASES.items():
+        low = low.replace(phrase, replacement)
+    low = WEEKS.sub(_weeks_to_days, low)
+
+    words, numbers, flipped, negated = {}, set(), set(), False
+    for tok in re.findall(r"[a-z]+|\d+(?:\.\d+)?", low):
         if tok[0].isdigit():
             numbers.add(float(tok))
-        elif tok in NUMBER_WORDS:
-            numbers.add(float(NUMBER_WORDS[tok]))
-        elif tok in NEGATIONS:
+        elif tok in lexicon.NUMBER_WORDS:
+            numbers.add(float(lexicon.NUMBER_WORDS[tok]))
+        elif tok in lexicon.NEGATIONS:
             negated = True
-        elif tok not in STOPWORDS:
-            words[stem(tok)] = tok
-    return Sentence(text, words, numbers, negated)
+        elif tok not in lexicon.STOPWORDS:
+            was_flipped = tok in lexicon.PREFIXED
+            tok = lexicon.PREFIXED.get(tok, tok)
+            tok = lexicon.SYNONYMS.get(tok, tok)
+            s = stem(tok)
+            words[s] = tok
+            if was_flipped:
+                flipped.add(s)
+    return Sentence(text, words, numbers, negated, flipped)
 
 
-def overlap(claim, ref):
-    if not claim.words:
+def join(a, b):
+    return Sentence(a.text + " " + b.text, {**a.words, **b.words}, a.numbers | b.numbers,
+                    a.negated or b.negated, a.flipped | b.flipped)
+
+
+def make_weights(refs):
+    """Rare words in the reference weigh more; unseen words weigh the most."""
+    df = {}
+    for r in refs:
+        for s in r.words:
+            df[s] = df.get(s, 0) + 1
+    n = len(refs)
+    return lambda s: math.log(1 + n / df.get(s, 0.5))
+
+
+def overlap(claim, ref, weight):
+    total = sum(weight(s) for s in claim.words)
+    if not total:
         return 0.0
-    return len(claim.words.keys() & ref.words.keys()) / len(claim.words)
+    return sum(weight(s) for s in claim.words if s in ref.words) / total
 
 
 def fmt_nums(nums):
     return ", ".join(str(int(n)) if n == int(n) else str(n) for n in sorted(nums))
 
 
-def judge(claim, refs):
-    # best reference sentence: highest word overlap, then most shared numbers
-    best_i = max(
-        range(len(refs)),
-        key=lambda i: (overlap(claim, refs[i]), len(claim.numbers & refs[i].numbers)),
-    )
-    ref = refs[best_i]
-    score = overlap(claim, ref)
-    unmatched = [claim.words[s] for s in claim.words if s not in ref.words]
+ANTONYM_MAP = {}
+for _a, _b in lexicon.ANTONYMS:
+    ANTONYM_MAP.setdefault(stem(_a), set()).add(stem(_b))
+    ANTONYM_MAP.setdefault(stem(_b), set()).add(stem(_a))
 
+
+def lexical_conflict(claim, ref):
+    """A word in the claim that the reference says the opposite of."""
+    for s, word in claim.words.items():
+        if s in ref.words and (s in claim.flipped) != (s in ref.flipped):
+            return "answer says '%s' but the reference says the opposite" % word
+        if s not in ref.words:
+            for other in ANTONYM_MAP.get(s, ()):
+                if other in ref.words:
+                    return "answer says '%s' but the reference says '%s'" % (word, ref.words[other])
+    return ""
+
+
+def judge(claim, refs, weight):
+    scores = [overlap(claim, r, weight) for r in refs]
+    best_i = max(range(len(refs)),
+                 key=lambda i: (scores[i], len(claim.numbers & refs[i].numbers)))
+    ref, score = refs[best_i], scores[best_i]
+    covered, paired = {best_i}, False
+
+    # the claim may be spread over two neighbouring reference sentences
+    if score < SUPPORTED_AT:
+        pairs = [(overlap(claim, join(refs[i], refs[i + 1]), weight), i) for i in range(len(refs) - 1)]
+        pair_score, i = max(pairs, default=(0.0, 0))
+        if pair_score >= score + PAIR_GAIN:
+            ref, score, covered, paired = join(refs[i], refs[i + 1]), pair_score, {i, i + 1}, True
+
+    unmatched = [w for s, w in claim.words.items() if s not in ref.words]
     result = ClaimResult(claim.text, "unsupported", round(score, 2), ref.text, "", unmatched)
     if score < ON_TOPIC_AT:
         result.evidence = ""
         result.reason = "nothing in the reference covers this"
-        return result, best_i
+        return result, covered
 
     if score >= SAME_TOPIC_AT:
-        if claim.negated != ref.negated:
+        if not paired and claim.negated != ref.negated:
             result.verdict = "contradicted"
             result.reason = "reference says the opposite (negation differs)"
-            return result, best_i
+            return result, covered
         if claim.numbers and ref.numbers and not claim.numbers <= ref.numbers:
             result.verdict = "contradicted"
             result.reason = "number differs: answer says %s, reference says %s" % (
                 fmt_nums(claim.numbers), fmt_nums(ref.numbers))
-            return result, best_i
+            return result, covered
 
-    if score >= SUPPORTED_AT:
+    # a rule in a neighbouring sentence can still contradict the claim
+    for i, r in enumerate(refs):
+        if scores[i] >= SAME_TOPIC_AT:
+            why = lexical_conflict(claim, r)
+            if why:
+                result.verdict = "contradicted"
+                result.reason = why
+                result.evidence = r.text
+                result.score = round(scores[i], 2)
+                return result, covered | {i}
+
+    if score >= SUPPORTED_AT or (paired and score >= PARTIAL_AT + 0.25):
         extra = claim.numbers - ref.numbers
         if extra:
             result.verdict = "partial"
             result.reason = "number %s is not in the reference" % fmt_nums(extra)
         else:
             result.verdict = "supported"
+            if paired:
+                result.reason = "combines two reference sentences"
     elif score >= PARTIAL_AT:
         result.verdict = "partial"
         result.reason = "part of the claim is not in the reference"
     else:
         result.reason = "only loosely related to the reference"
-    return result, best_i
+    return result, covered
 
 
-def missing_facts(refs, answer, covered):
+def missing_facts(refs, answer, covered, weight):
     """Reference sentences with hard facts (numbers, restrictions) on the same
     topic as the answer that no claim touched."""
     out = []
@@ -159,8 +227,8 @@ def missing_facts(refs, answer, covered):
         if i in covered:
             continue
         raw = set(re.findall(r"[a-z]+", ref.text.lower()))
-        is_hard = bool(ref.numbers) or bool(raw & RESTRICTION_WORDS) or ref.negated
-        if is_hard and len(ref.words.keys() & answer.words.keys()) >= 2:
+        is_hard = bool(ref.numbers) or bool(raw & lexicon.RESTRICTION_WORDS) or ref.negated
+        if is_hard and overlap(ref, answer, weight) >= MISSING_TOPIC_AT:
             out.append(ref.text)
     return out
 
@@ -170,25 +238,24 @@ def check(reference, answer):
     refs = [r for r in refs if r.words or r.numbers]
     if not refs:
         raise ValueError("reference has no content")
-
-    claims = []
-    for text in split_sentences(answer):
-        c = analyse(text)
-        if len(c.words) >= 2 or (c.words and c.numbers):  # skip "Thanks!" and the like
-            claims.append(c)
+    weight = make_weights(refs)
 
     results, covered = [], set()
-    for c in claims:
-        r, idx = judge(c, refs)
-        results.append(r)
-        if r.score >= SAME_TOPIC_AT:
-            covered.add(idx)
+    for text in split_claims(answer):
+        c = analyse(text)
+        if len(c.words) >= 2 or (c.words and c.numbers):  # skip "Thanks!" and the like
+            r, used = judge(c, refs, weight)
+            results.append(r)
+            if r.score >= SAME_TOPIC_AT:
+                covered |= used
 
-    all_answer = analyse(answer)
+    answer_words = analyse(answer).words
+    vocab = set().union(*(r.words for r in refs))
+    known = len(answer_words.keys() & vocab) / len(answer_words) if answer_words else 1.0
     return {
         "claims": results,
-        "missing": missing_facts(refs, all_answer, covered),
-        "off_topic": bool(results) and all(r.score < ON_TOPIC_AT for r in results),
+        "missing": missing_facts(refs, analyse(answer), covered, weight),
+        "off_topic": bool(results) and known < OFF_TOPIC_BELOW,
     }
 
 
@@ -205,9 +272,12 @@ def render(report):
     counts = {}
     for r in report["claims"]:
         counts[r.verdict] = counts.get(r.verdict, 0) + 1
+    total = len(report["claims"])
     summary = ", ".join("%d %s" % (n, v) for v, n in sorted(counts.items()))
     lines.append("")
-    lines.append("%d claims: %s" % (len(report["claims"]), summary or "none"))
+    lines.append("%d claims: %s" % (total, summary or "none"))
+    if total:
+        lines.append("%d%% of claims fully supported" % round(100 * counts.get("supported", 0) / total))
     if report["off_topic"]:
         lines.append("This answer looks off topic for the reference.")
     if report["missing"]:
@@ -244,6 +314,8 @@ def main(argv=None):
     parser.add_argument("reference", nargs="?", help="path to the reference text")
     parser.add_argument("answer", nargs="?", help="path to the answer text")
     parser.add_argument("--json", action="store_true", help="print JSON instead of text")
+    parser.add_argument("--strict", action="store_true",
+                        help="exit with status 1 if any claim is unsupported or contradicted")
     parser.add_argument("--examples", action="store_true", help="run every file in examples/")
     args = parser.parse_args(argv)
 
@@ -257,6 +329,8 @@ def main(argv=None):
     answer = Path(args.answer).read_text(encoding="utf-8")
     report = check(reference, answer)
     print(to_json(report) if args.json else render(report))
+    if args.strict and any(r.verdict in ("unsupported", "contradicted") for r in report["claims"]):
+        return 1
     return 0
 
 
