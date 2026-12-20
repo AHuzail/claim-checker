@@ -22,11 +22,11 @@ Run the tests:
 python -m unittest
 ```
 
-Add `--json` to get machine readable output.
+Add `--json` to get machine readable output, or `--strict` to exit with status 1 when any claim is unsupported or contradicted (handy in a script).
 
 ## Output
 
-Each claim (sentence) in the answer gets one verdict:
+Each claim (a sentence or clause) in the answer gets one verdict:
 
 | verdict | meaning |
 | --- | --- |
@@ -35,50 +35,57 @@ Each claim (sentence) in the answer gets one verdict:
 | `unsupported` | the reference doesn't cover it |
 | `contradicted` | the reference covers it but with a different number, or the opposite polarity ("cannot" vs "can") |
 
-Example (`examples/mixed.txt`):
+Example (`examples/tricky.txt`):
 
 ```
-[PARTIAL] Items can be returned within 30 days of delivery, and we will collect them from your home.
-    why: part of the claim is not in the reference
-    not found in reference: collect, home
-    closest reference: Items can be returned within 30 days of delivery for a full refund.
-[SUPPORTED] Refunds are issued within 5 business days.
+[SUPPORTED] You get your money back within five business days.
     closest reference: Refunds are issued to the original payment method within 5 business days of us receiving the return.
+[CONTRADICTED] Return shipping is free.
+    why: answer says 'free' but the reference says 'costs'
+    closest reference: Return shipping costs $6, which is deducted from the refund.
+[CONTRADICTED] Items can be returned within 30 days of delivery if they are used.
+    why: answer says 'used' but the reference says the opposite
+    closest reference: The item must be unused and in its original packaging.
 ```
 
 It also prints `Possibly left out:` for reference sentences with hard facts (numbers, "must", "cannot") that are on the answer's topic but that no claim touched, and a note if the whole answer looks off topic.
 
 ## How it works
 
-1. Split the answer and the reference into sentences.
-2. Lowercase, drop stopwords, and strip simple suffixes (`returned` -> `return`).
-3. For each claim, find the reference sentence that contains the biggest share of the claim's words.
-4. If the share is high enough, compare numbers (`60` vs `30`, `thirty` counts as 30) and negation. A mismatch means `contradicted`, whatever the word overlap says.
-5. Otherwise the share decides: 0.8+ supported, 0.5+ partial, below that unsupported.
+1. Cut the answer into claims: sentences, then clauses joined by "but" or ", and".
+2. Normalise words: lowercase, drop stopwords, strip simple suffixes (`returned` -> `return`), rewrite paraphrases from `lexicon.py` ("money back" -> "refund"), turn number words and weeks into numbers and days.
+3. Weight each word by how rare it is in the reference, so "return" (in several sentences) counts for less than "warranty". Words the reference never uses weigh the most.
+4. For each claim find the reference sentence that covers the biggest weighted share of its words. If two neighbouring sentences cover it much better, use both.
+5. If that share is high enough, check for conflicts and call the claim `contradicted` whatever the overlap says:
+   - a number that doesn't match (`60` vs `30`, `two weeks` vs `30 days`)
+   - negation on one side only ("cannot" vs "can")
+   - a flipped word: `used` vs `unused`, or an antonym pair such as `free` vs `costs`, `closed` vs `available`. These are checked against every reference sentence, because the rule that breaks a claim is often in a neighbouring sentence.
+6. Otherwise the share decides: 0.8+ supported, 0.5+ partial, below that unsupported.
 
-The thresholds are at the top of `checker.py`.
+The thresholds are at the top of `checker.py`. The word lists (stopwords, paraphrases, antonyms) are in `lexicon.py`.
 
 ## Files
 
 ```
 checker.py        the checker and the CLI
+lexicon.py        word lists: stopwords, paraphrases, antonyms
 test_checker.py   unit tests
 examples/         policy.txt plus one answer per case
 ```
 
-Cases: `supported`, `unsupported`, `mixed` (one partial, one supported), `contradicts`, `off_topic`.
+Cases: `supported`, `unsupported`, `mixed` (right and invented clauses in one sentence), `contradicts`, `off_topic`, `tricky` (a paraphrase plus two contradictions that plain word overlap misses).
 
 ## Where it gets things wrong
 
 These are real outputs from running `checker.py` on `examples/policy.txt`.
 
-- **Paraphrases are missed.** "You get your money back within five business days." comes out `unsupported` because the policy says "refund" and "original payment method", not "money back". It only knows shared words.
-- **A contradiction made of new words looks like a partial match.** "Return shipping is free." is `partial`: it shares "return shipping" with the sentence about the $6 fee, and "free" is just an extra word. The right verdict is `contradicted`. It only catches opposites that show up as a number or a negation.
-- **Conditions get lost.** "Items can be returned within 30 days of delivery if they are used." is `supported`. It matches the first policy sentence and never looks at the "must be unused" rule next to it.
-- **Claims that need two sentences.** Each claim is matched against a single reference sentence, so an answer that correctly combines two policy sentences scores low.
+- **Paraphrases only work if they're in `lexicon.py`.** "Express delivery costs fifteen dollars." is `unsupported`: it doesn't know delivery means shipping here, and "fifteen" isn't in the number list. "money back" works only because I added it.
+- **Durations are only partly understood.** Weeks with a number become days, but "Shipping takes about a week." is `unsupported` instead of `contradicted` (the policy says 3 to 5 business days), and ranges like "3 to 5" are compared as two separate numbers.
+- **Two facts joined by a plain "and" are judged as one.** "Standard shipping takes 3 to 5 business days and orders over $50 ship free." comes out `contradicted`, because it's matched against one reference sentence and the other fact's numbers don't fit. Only ", and" and "but" split a claim.
+- **Antonyms and flips only catch what's listed.** "...even if they have been worn." is just `partial`. "worn" is not in the policy and nothing says it conflicts with "unused".
 - **"Possibly left out" is noisy.** It guesses at topic from shared words, so "business days" in an answer about refunds also pulls in the shipping times.
 - Sentence splitting is a regex, so abbreviations like "e.g." split in the wrong place.
 
 ## What I'd change
 
-Replace the word-overlap matching with something that understands paraphrase (synonym lists at minimum, a small local entailment model if dependencies are allowed), and keep the number and negation checks as they are, since those are the part that works reliably.
+Replace the hand-written word lists with something that learns paraphrase, such as a small local entailment model if dependencies are allowed, and keep the number, negation and antonym checks as a deterministic layer on top. Those are the part that is easy to explain, and they catch the confident wrong answers that plain word overlap lets through.
