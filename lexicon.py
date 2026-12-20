@@ -7,15 +7,20 @@ it its this that these those they them their we us our you your i my me he she h
 will would can could should may might must shall
 as than then there here also just very all any every each some more most other
 what which who whom when where how why about over under up out
+one pm dollar dollars usd
 """.split())
 
 NEGATIONS = {"not", "no", "never", "cannot", "without", "non", "none"}
 
+# "one" is left out on purpose: "the one you ordered" is not a number
 NUMBER_WORDS = {
-    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
     "seven": 7, "eight": 8, "nine": 9, "ten": 10, "twelve": 12,
     "fourteen": 14, "thirty": 30, "sixty": 60, "ninety": 90,
 }
+
+# phrases that contain a negation word but don't negate anything
+IGNORED = ["no problem", "no worries", "no hassle", "not a problem", "no questions asked"]
 
 # multi-word paraphrases rewritten to the word the policy would use
 PHRASES = {

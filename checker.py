@@ -28,11 +28,16 @@ PARTIAL_AT = 0.5
 SAME_TOPIC_AT = 0.4   # below this we don't trust a number/negation comparison
 ON_TOPIC_AT = 0.2
 PAIR_GAIN = 0.1       # two joined reference sentences must beat one by this much
+PAIRED_SUPPORTED_AT = 0.75  # slightly looser: two sentences rarely line up as neatly as one
 MISSING_TOPIC_AT = 0.3
 OFF_TOPIC_BELOW = 0.1  # share of the answer's words that appear anywhere in the reference
 
 CLAUSE_BREAK = re.compile(r",\s+(?:and|but|while|although)\s+|\s+but\s+", re.I)
-WEEKS = re.compile(r"(\d+(?:\.\d+)?|%s)[\s-]*weeks?\b" % "|".join(lexicon.NUMBER_WORDS))
+NUM = r"\d+(?:\.\d+)?"
+WEEKS = re.compile(r"\b(%s|%s)[\s-]*weeks?\b" % (NUM, "|".join(lexicon.NUMBER_WORDS)))
+WEEK_RANGE = re.compile(r"\b(%s)\s*(?:to|-)\s*(%s)[\s-]*weeks?\b" % (NUM, NUM))
+RANGE = re.compile(r"\b(%s)\s*(?:to|-|through)\s*(%s)\b" % (NUM, NUM))
+ONE_UNIT = re.compile(r"\bone(?=[\s-]+(?:day|week|month|year|hour|business|dollar))")
 
 
 @dataclass
@@ -42,6 +47,15 @@ class Sentence:
     numbers: set
     negated: bool
     flipped: set         # stems written with a prefix like "un-"
+    ranges: list = field(default_factory=list)   # (low, high) from "3 to 5"
+
+    @property
+    def polarity(self):
+        # "must be unused" and "must not be used" say the same thing
+        return self.negated != (len(self.flipped) % 2 == 1)
+
+    def has_number(self, n):
+        return n in self.numbers or any(lo <= n <= hi for lo, hi in self.ranges)
 
 
 @dataclass
@@ -55,6 +69,8 @@ class ClaimResult:
 
 
 def split_sentences(text):
+    # undo hard line wraps: a line that stops mid-sentence and the next one continues it
+    text = re.sub(r"(?<![.!?:;\n])[ \t]*\n(?=[a-z]|\d+\s)", " ", text)
     parts = re.split(r"(?<=[.!?])\s+|\n+|;\s*", text.strip())
     out = []
     for p in parts:
@@ -83,6 +99,10 @@ def stem(word):
     return word
 
 
+def _week_range_to_days(match):
+    return " %g to %g days " % (float(match.group(1)) * 7, float(match.group(2)) * 7)
+
+
 def _weeks_to_days(match):
     raw = match.group(1)
     value = float(raw) if raw[0].isdigit() else lexicon.NUMBER_WORDS[raw]
@@ -92,9 +112,15 @@ def _weeks_to_days(match):
 def analyse(text):
     low = text.lower().replace("\u2019", "'")
     low = low.replace("can't", "cannot").replace("won't", "will not").replace("n't", " not ")
+    for phrase in lexicon.IGNORED:
+        low = low.replace(phrase, " ")
     for phrase, replacement in lexicon.PHRASES.items():
         low = low.replace(phrase, replacement)
+    low = re.sub(r"(?<=\d),(?=\d{3}\b)", "", low)          # 1,000 -> 1000
+    low = ONE_UNIT.sub("1", low)
+    low = WEEK_RANGE.sub(_week_range_to_days, low)
     low = WEEKS.sub(_weeks_to_days, low)
+    ranges = [(float(a), float(b)) for a, b in RANGE.findall(low) if float(a) < float(b)]
 
     words, numbers, flipped, negated = {}, set(), set(), False
     for tok in re.findall(r"[a-z]+|\d+(?:\.\d+)?", low):
@@ -104,7 +130,7 @@ def analyse(text):
             numbers.add(float(lexicon.NUMBER_WORDS[tok]))
         elif tok in lexicon.NEGATIONS:
             negated = True
-        elif tok not in lexicon.STOPWORDS:
+        elif tok not in lexicon.STOPWORDS and len(tok) > 1:   # len check drops the "s" of "customer's"
             was_flipped = tok in lexicon.PREFIXED
             tok = lexicon.PREFIXED.get(tok, tok)
             tok = lexicon.SYNONYMS.get(tok, tok)
@@ -112,12 +138,12 @@ def analyse(text):
             words[s] = tok
             if was_flipped:
                 flipped.add(s)
-    return Sentence(text, words, numbers, negated, flipped)
+    return Sentence(text, words, numbers, negated, flipped, ranges)
 
 
 def join(a, b):
     return Sentence(a.text + " " + b.text, {**a.words, **b.words}, a.numbers | b.numbers,
-                    a.negated or b.negated, a.flipped | b.flipped)
+                    a.negated or b.negated, a.flipped | b.flipped, a.ranges + b.ranges)
 
 
 def make_weights(refs):
@@ -150,8 +176,11 @@ for _a, _b in lexicon.ANTONYMS:
 def lexical_conflict(claim, ref):
     """A word in the claim that the reference says the opposite of."""
     for s, word in claim.words.items():
-        if s in ref.words and (s in claim.flipped) != (s in ref.flipped):
-            return "answer says '%s' but the reference says the opposite" % word
+        if s in ref.words and (s in claim.flipped or s in ref.flipped):
+            claim_says = (s in claim.flipped) != claim.negated
+            ref_says = (s in ref.flipped) != ref.negated
+            if claim_says != ref_says:
+                return "answer says '%s' but the reference says the opposite" % word
         if s not in ref.words:
             for other in ANTONYM_MAP.get(s, ()):
                 if other in ref.words:
@@ -181,11 +210,12 @@ def judge(claim, refs, weight):
         return result, covered
 
     if score >= SAME_TOPIC_AT:
-        if not paired and claim.negated != ref.negated:
+        if not paired and claim.polarity != ref.polarity:
             result.verdict = "contradicted"
-            result.reason = "reference says the opposite (negation differs)"
+            result.reason = lexical_conflict(claim, ref) or "reference says the opposite (negation differs)"
             return result, covered
-        if claim.numbers and ref.numbers and not claim.numbers <= ref.numbers:
+        wrong = {n for n in claim.numbers if not ref.has_number(n)}
+        if wrong and ref.numbers:
             result.verdict = "contradicted"
             result.reason = "number differs: answer says %s, reference says %s" % (
                 fmt_nums(claim.numbers), fmt_nums(ref.numbers))
@@ -202,8 +232,8 @@ def judge(claim, refs, weight):
                 result.score = round(scores[i], 2)
                 return result, covered | {i}
 
-    if score >= SUPPORTED_AT or (paired and score >= PARTIAL_AT + 0.25):
-        extra = claim.numbers - ref.numbers
+    if score >= (PAIRED_SUPPORTED_AT if paired else SUPPORTED_AT):
+        extra = {n for n in claim.numbers if not ref.has_number(n)}
         if extra:
             result.verdict = "partial"
             result.reason = "number %s is not in the reference" % fmt_nums(extra)
@@ -234,7 +264,8 @@ def missing_facts(refs, answer, covered, weight):
 
 
 def check(reference, answer):
-    refs = [analyse(s) for s in split_sentences(reference)]
+    # clauses too: "Items can be returned, but sale items cannot" holds two separate rules
+    refs = [analyse(s) for s in split_claims(reference)]
     refs = [r for r in refs if r.words or r.numbers]
     if not refs:
         raise ValueError("reference has no content")
@@ -276,6 +307,8 @@ def render(report):
     summary = ", ".join("%d %s" % (n, v) for v, n in sorted(counts.items()))
     lines.append("")
     lines.append("%d claims: %s" % (total, summary or "none"))
+    if not total:
+        lines.append("No checkable claims found in the answer.")
     if total:
         lines.append("%d%% of claims fully supported" % round(100 * counts.get("supported", 0) / total))
     if report["off_topic"]:
@@ -300,12 +333,12 @@ def to_json(report):
 
 def run_examples():
     folder = Path(__file__).parent / "examples"
-    reference = (folder / "policy.txt").read_text(encoding="utf-8")
+    reference = (folder / "policy.txt").read_text(encoding="utf-8-sig")
     for path in sorted(folder.glob("*.txt")):
         if path.name == "policy.txt":
             continue
         print("=== %s ===" % path.stem)
-        print(render(check(reference, path.read_text(encoding="utf-8"))))
+        print(render(check(reference, path.read_text(encoding="utf-8-sig"))))
         print()
 
 
@@ -325,9 +358,18 @@ def main(argv=None):
     if not args.reference or not args.answer:
         parser.error("give a reference file and an answer file, or use --examples")
 
-    reference = Path(args.reference).read_text(encoding="utf-8")
-    answer = Path(args.answer).read_text(encoding="utf-8")
-    report = check(reference, answer)
+    # claims often hold emoji or curly quotes a Windows console can't print
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
+    try:
+        reference = Path(args.reference).read_text(encoding="utf-8-sig")
+        answer = Path(args.answer).read_text(encoding="utf-8-sig")
+        report = check(reference, answer)
+    except (OSError, ValueError) as err:   # missing file, bad encoding, empty reference
+        print("error: %s" % err, file=sys.stderr)
+        return 2
     print(to_json(report) if args.json else render(report))
     if args.strict and any(r.verdict in ("unsupported", "contradicted") for r in report["claims"]):
         return 1
